@@ -1,16 +1,17 @@
 {
+  "discord_token": "YOUR_DISCORD_BOT_TOKEN_HERE",
+  "smtp": {
+    "host": "smtp.gmail.com",
+    "port": 587,
+    "username": "your-email@gmail.com",
+    "password": "your-app-password",
+    "from_email": "your-email@gmail.com",
+    "to_email": "your-nixplay-email@nixplayemail.com"
+  },
+  "trigger_emoji_name": "camera",
+  "confirm_emoji_name": "white_check_mark",
   "monitored_channels": [
     123456789012345678
-  ],
-  "confirm_emoji": "✅",
-  "trigger_emoji": "📸",
-  "smtp": {
-    "to_email": "your-nixplay-email@nixplayemail.com",
-    "from_email": "your-email@gmail.com",
-    "password": "your-app-password",
-    "username": "your-email@gmail.com",
-    "port": 587,
-    "host": "smtp.gmail.com",
-    "discord_token": "YOUR_DISCORD_BOT_TOKEN_HERE"
-  }
+  ]
 }
+
