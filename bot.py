@@ -16,7 +16,7 @@ from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Union
 
 import aiohttp
 import discord
@@ -52,6 +52,21 @@ class Config(BaseModel):
     trigger_emoji_name: str = Field(
         ..., description="Emoji name to trigger image upload"
     )
+    logo_emoji_name: Optional[str] = Field(
+        default=None,
+        description=(
+            "Custom emoji name for the Nixplay logo shown while an upload is "
+            "pending (defaults to trigger_emoji_name)"
+        ),
+    )
+    prompt_emoji_name: str = Field(
+        default="❓",
+        description="Emoji to react with as the cancel prompt during the grace period",
+    )
+    grace_period_seconds: int = Field(
+        default=300,
+        description="Seconds to wait before uploading, giving users time to cancel",
+    )
     confirm_emoji_name: str = Field(
         ..., description="Emoji name to confirm successful upload"
     )
@@ -74,6 +89,16 @@ class Config(BaseModel):
         with open(path, "r") as f:
             data = json.load(f)
         return cls(**data)
+
+
+class PendingUpload:
+    """An image upload waiting out the grace period."""
+
+    def __init__(self, message: discord.Message, images: List[tuple[bytes, str]]):
+        self.message = message
+        self.images = images
+        self.task: Optional[asyncio.Task] = None
+        self.uploading = False
 
 
 class ImageUploader:
@@ -228,13 +253,25 @@ class NixplayBot(commands.Bot):
         self.config = config
         self.uploader = ImageUploader(config)
         self.trigger_emoji_name = config.trigger_emoji_name
+        self.logo_emoji_name = config.logo_emoji_name or config.trigger_emoji_name
+        self.prompt_emoji_name = config.prompt_emoji_name
+        self.grace_period_seconds = config.grace_period_seconds
         self.confirm_emoji_name = config.confirm_emoji_name
         self.monitored_channels = set(config.monitored_channels)
 
         # Upload cache: set of message IDs that have been uploaded
         self.uploaded_messages = set()
 
+        # Message IDs currently waiting out the grace period
+        self.pending_uploads: dict[int, PendingUpload] = {}
+
+        # Message IDs currently being inspected for images, to avoid double-scheduling
+        self._scheduling: set[int] = set()
+
         logger.info(f"Bot initialized with trigger emoji: {self.trigger_emoji_name}")
+        logger.info(f"Logo emoji: {self.logo_emoji_name}")
+        logger.info(f"Cancel prompt emoji: {self.prompt_emoji_name}")
+        logger.info(f"Grace period: {self.grace_period_seconds}s")
         logger.info(f"Confirm emoji: {self.confirm_emoji_name}")
         logger.info(f"Monitored channels: {self.monitored_channels}")
 
@@ -247,16 +284,65 @@ class NixplayBot(commands.Bot):
                 return emoji
         return None
 
-    def _get_emoji_str(
+    def _resolve_emoji(
         self, emoji_name: str, guild: Optional[discord.Guild] = None
-    ) -> str:
-        """Get emoji string - checks for custom emoji in guild, falls back to unicode"""
+    ) -> Union[discord.Emoji, str]:
+        """Resolve a custom emoji by name, falling back to a unicode/plain value."""
         if guild:
             custom_emoji = self._find_emoji(guild, emoji_name)
             if custom_emoji:
-                return str(custom_emoji)
-        # Fall back to unicode emoji or plain name
+                return custom_emoji
         return emoji_name
+
+    def _emoji_name(self, emoji) -> str:
+        """Get the configured name for a reaction emoji."""
+        name = getattr(emoji, "name", None)
+        if name is not None:
+            return name
+        return str(emoji)
+
+    def _is_cancel_reaction(self, emoji_name: str) -> bool:
+        """Whether the emoji is the question-mark cancel prompt."""
+        return emoji_name == self.prompt_emoji_name
+
+    async def _add_prompt_reactions(self, message: discord.Message):
+        """Show the Nixplay logo and a question mark while upload is pending."""
+        guild = getattr(message, "guild", None)
+        for emoji_name in dict.fromkeys([self.logo_emoji_name, self.prompt_emoji_name]):
+            try:
+                await message.add_reaction(self._resolve_emoji(emoji_name, guild))
+            except discord.HTTPException as e:
+                logger.warning(
+                    f"Could not add prompt reaction {emoji_name!r} to message "
+                    f"{message.id}: {e}"
+                )
+
+    async def _remove_prompt_reactions(self, message: discord.Message):
+        """Remove the logo/question-mark prompt reactions added by the bot."""
+        guild = getattr(message, "guild", None)
+        for emoji_name in dict.fromkeys([self.logo_emoji_name, self.prompt_emoji_name]):
+            try:
+                await message.remove_reaction(
+                    self._resolve_emoji(emoji_name, guild), self.user
+                )
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as e:
+                logger.warning(
+                    f"Could not remove prompt reaction {emoji_name!r} from message "
+                    f"{message.id}: {e}"
+                )
+
+    async def _add_confirm_reaction(self, message: discord.Message):
+        """Add the success reaction."""
+        guild = getattr(message, "guild", None)
+        confirm_emoji = (
+            self._find_emoji(guild, self.confirm_emoji_name) if guild else None
+        )
+        if confirm_emoji:
+            await message.add_reaction(confirm_emoji)
+        else:
+            await message.add_reaction(self.confirm_emoji_name)
 
     async def setup_hook(self):
         """Called when the bot is starting up"""
@@ -279,7 +365,7 @@ class NixplayBot(commands.Bot):
             logger.info(
                 f"Message detected in monitored channel: {message.channel.name} ({message.channel.id})"
             )
-            await self.process_message_images(message)
+            await self.schedule_upload(message)
 
         # Process commands
         await self.process_commands(message)
@@ -290,11 +376,7 @@ class NixplayBot(commands.Bot):
         if user.bot:
             return
 
-        # Get emoji name
-        if isinstance(reaction.emoji, discord.Emoji):
-            emoji_name = reaction.emoji.name
-        else:
-            emoji_name = str(reaction.emoji)
+        emoji_name = self._emoji_name(reaction.emoji)
 
         # Remove confirm emoji if a user tries to use it (only bot can use it)
         if emoji_name == self.confirm_emoji_name:
@@ -309,61 +391,147 @@ class NixplayBot(commands.Bot):
                 )
             return
 
+        # While an upload is pending, clicking the question mark cancels it
+        if reaction.message.id in self.pending_uploads:
+            if self._is_cancel_reaction(emoji_name):
+                await self.cancel_pending_upload(
+                    reaction.message, f"{user.name} clicked {emoji_name}"
+                )
+            return
+
         # Check if it's the trigger emoji
         if emoji_name == self.trigger_emoji_name:
             logger.info(
                 f"Trigger emoji detected from {user.name} on message {reaction.message.id}"
             )
-            await self.process_message_images(reaction.message)
+            await self.schedule_upload(reaction.message)
 
-    async def process_message_images(self, message: discord.Message):
-        """Process and upload images from a message"""
+    async def on_reaction_remove(
+        self, reaction: discord.Reaction, user: discord.User
+    ):
+        """Cancel if someone with Manage Messages removes the question mark."""
+        # Ignore bot's own reactions
+        if user.bot:
+            return
+
+        if reaction.message.id not in self.pending_uploads:
+            return
+
+        emoji_name = self._emoji_name(reaction.emoji)
+        if self._is_cancel_reaction(emoji_name):
+            await self.cancel_pending_upload(
+                reaction.message, f"{user.name} removed {emoji_name}"
+            )
+
+    async def schedule_upload(self, message: discord.Message):
+        """Queue a message's images for upload after the grace period."""
+        # Check cache - skip if already uploaded
+        if message.id in self.uploaded_messages:
+            logger.info(f"Message {message.id} already uploaded, skipping")
+            return
+
+        if message.id in self.pending_uploads or message.id in self._scheduling:
+            logger.info(f"Message {message.id} already pending upload, skipping")
+            return
+
+        # Guard against on_message and on_reaction_add racing on the same message
+        self._scheduling.add(message.id)
         try:
-            # Check cache - skip if already uploaded
-            if message.id in self.uploaded_messages:
-                logger.info(f"Message {message.id} already uploaded, skipping")
-                return
-
             images = await self.extract_images(message)
 
             if not images:
                 logger.info(f"No images found in message {message.id}")
                 return
 
-            logger.info(f"Found {len(images)} image(s) in message {message.id}")
-
-            # Upload images with Discord metadata
-            success = await self.uploader.upload_images(
-                images, message.id, message.channel.id
+            logger.info(
+                f"Found {len(images)} image(s) in message {message.id}; "
+                f"waiting {self.grace_period_seconds}s before upload"
             )
 
-            # Add confirmation reaction if successful
-            if success:
-                # Add to cache
-                self.uploaded_messages.add(message.id)
+            pending = PendingUpload(message, images)
+            self.pending_uploads[message.id] = pending
 
-                # Find and use the confirm emoji
-                guild = message.guild if hasattr(message, "guild") else None
-                confirm_emoji = (
-                    self._find_emoji(guild, self.confirm_emoji_name) if guild else None
+            # Show the Nixplay logo + question mark prompt
+            await self._add_prompt_reactions(message)
+
+            pending.task = asyncio.create_task(
+                self._upload_after_grace_period(pending)
+            )
+        except Exception as e:
+            self.pending_uploads.pop(message.id, None)
+            logger.error(f"Error scheduling message {message.id}: {e}", exc_info=True)
+        finally:
+            self._scheduling.discard(message.id)
+
+    async def cancel_pending_upload(self, message: discord.Message, reason: str):
+        """Cancel a pending upload and leave the message with no reactions."""
+        pending = self.pending_uploads.get(message.id)
+        if pending is None or pending.uploading:
+            return
+
+        self.pending_uploads.pop(message.id, None)
+        if pending.task:
+            pending.task.cancel()
+
+        logger.info(f"Cancelled pending upload for message {message.id}: {reason}")
+
+        try:
+            # Clear the user's trigger reaction and the bot's prompt reactions
+            await message.clear_reactions()
+        except discord.Forbidden:
+            logger.warning(
+                f"Missing Manage Messages permission to clear reactions on message "
+                f"{message.id}"
+            )
+            await self._remove_prompt_reactions(message)
+        except discord.HTTPException as e:
+            logger.warning(f"Failed to clear reactions on message {message.id}: {e}")
+
+    async def _upload_after_grace_period(self, pending: PendingUpload):
+        """Wait out the grace period, then upload unless the user cancelled."""
+        message = pending.message
+        try:
+            try:
+                await asyncio.sleep(self.grace_period_seconds)
+            except asyncio.CancelledError:
+                logger.info(f"Pending upload for message {message.id} cancelled")
+                raise
+
+            if self.pending_uploads.get(message.id) is not pending:
+                return
+
+            # Past the point of cancellation: a click can no longer interrupt SMTP
+            pending.uploading = True
+
+            try:
+                # Swap the prompt for the real result reaction
+                await self._remove_prompt_reactions(message)
+
+                success = await self.uploader.upload_images(
+                    pending.images, message.id, message.channel.id
                 )
 
-                if confirm_emoji:
-                    await message.add_reaction(confirm_emoji)
+                if success:
+                    self.uploaded_messages.add(message.id)
+                    await self._add_confirm_reaction(message)
+                    logger.info(
+                        f"Added confirmation reaction to message {message.id}"
+                    )
                 else:
-                    # Fallback to emoji name/unicode
-                    await message.add_reaction(self.confirm_emoji_name)
+                    logger.error(
+                        f"Failed to upload images from message {message.id}"
+                    )
+                    await message.add_reaction("❌")
 
-                logger.info(f"Added confirmation reaction to message {message.id}")
-            else:
-                logger.error(f"Failed to upload images from message {message.id}")
-                # Optionally add an error reaction
-                await message.add_reaction("❌")
-
-        except discord.Forbidden:
-            logger.error(f"Missing permissions to process message {message.id}")
-        except Exception as e:
-            logger.error(f"Error processing message {message.id}: {e}", exc_info=True)
+            except discord.Forbidden:
+                logger.error(f"Missing permissions to process message {message.id}")
+            except Exception as e:
+                logger.error(
+                    f"Error processing message {message.id}: {e}", exc_info=True
+                )
+        finally:
+            if self.pending_uploads.get(message.id) is pending:
+                self.pending_uploads.pop(message.id, None)
 
     async def extract_images(self, message: discord.Message) -> List[tuple[bytes, str]]:
         """

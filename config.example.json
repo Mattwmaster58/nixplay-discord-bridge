@@ -8,10 +8,12 @@
     "from_email": "your-email@gmail.com",
     "to_email": "your-nixplay-email@nixplayemail.com"
   },
-  "trigger_emoji_name": "camera",
-  "confirm_emoji_name": "white_check_mark",
+  "trigger_emoji_name": "nixplay",
+  "logo_emoji_name": "nixplay",
+  "prompt_emoji_name": "❓",
+  "grace_period_seconds": 300,
+  "confirm_emoji_name": "nixplay_confirm",
   "monitored_channels": [
     123456789012345678
   ]
 }
-

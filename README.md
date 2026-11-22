@@ -3,8 +3,11 @@
 Quick and dirty Discord bot uploads images to Nixplay frames via SMTP 
 
 **Features:** 
- - React with emoji to upload
- - Auto-upload from channels
+ - React with the `nixplay` emoji to queue an upload
+ - Auto-queue images posted in monitored channels
+ - 5-minute grace period: the bot reacts with the Nixplay logo and ❓
+ - Click ❓ to cancel the upload and clear all reactions
+ - After the grace period the upload runs automatically and confirms with `nixplay_confirm`
 
 ## Setup
 
@@ -20,7 +23,7 @@ uv sync
 
 **Configure**
 
-Sample config is in config.example.json. Every field is required.
+Sample config is in config.example.json. `grace_period_seconds` (default `300`) and `prompt_emoji_name` (default `❓`) are optional.
 
 **Run**
 ```bash
